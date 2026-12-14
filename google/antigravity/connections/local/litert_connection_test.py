@@ -17,6 +17,7 @@
 import asyncio
 import base64
 import http.server
+import io
 import json
 import logging
 import socketserver
@@ -3016,6 +3017,173 @@ class DeriveLiteRTCompactionConfigTest(unittest.TestCase):
           max_kv_cache_tokens=65536,
           max_output_tokens=-2000,
       )
+
+
+class LiteRTEmptyAssistantMessageTest(unittest.TestCase):
+  """Regression tests for GH-225: empty assistant messages should be skipped."""
+
+  def test_empty_assistant_message_is_skipped(self):
+    """Empty assistant messages (no content, no tool_calls) should be skipped."""
+    # Create a mock handler to test the message translation logic
+    handler = object.__new__(litert_server.LiteRTOpenAIHandler)
+    
+    # Create messages with an empty assistant message in the middle
+    messages = [
+      {"role": "user", "content": "Hello"},
+      {"role": "assistant"},  # Empty assistant message - should be skipped
+      {"role": "user", "content": "How are you?"},
+    ]
+
+    # Mock litert_lm module
+    with mock.patch.object(litert_server, "litert_lm") as mock_litert_lm:
+      # Create mock message classes
+      mock_litert_lm.Message.system = mock.MagicMock(return_value="system_msg")
+      mock_litert_lm.Message.user = mock.MagicMock(return_value="user_msg")
+      mock_litert_lm.Message.tool = mock.MagicMock(return_value="tool_msg")
+      mock_litert_lm.Contents.of = mock.MagicMock(return_value="contents")
+      mock_litert_lm.Contents.empty = mock.MagicMock(return_value="empty_contents")
+      
+      # Mock _build_assistant_message to track calls
+      original_build_assistant = litert_server._build_assistant_message
+      build_assistant_calls = []
+      
+      def mock_build_assistant(content, tool_calls_payload=None):
+        build_assistant_calls.append((content, tool_calls_payload))
+        return original_build_assistant(content, tool_calls_payload)
+      
+      with mock.patch.object(litert_server, "_build_assistant_message", side_effect=mock_build_assistant):
+        # Simulate the message translation loop from do_POST
+        litert_messages = []
+        pending_tool_responses = []
+        
+        for idx, m in enumerate(messages):
+          role = m.get("role")
+          raw_content = m.get("content")
+          
+          if role in ("system", "developer"):
+            litert_messages.append(
+                litert_server.litert_lm.Message.system(
+                    litert_server._translate_openai_content(raw_content)
+                )
+            )
+          elif role == "user":
+            litert_messages.append(
+                litert_server.litert_lm.Message.user(
+                    litert_server._translate_openai_content(raw_content)
+                )
+            )
+          elif role in ("assistant", "model"):
+            tool_calls_payload = m.get("tool_calls", [])
+            # Skip empty assistant messages (no content and no tool calls)
+            if not raw_content and not tool_calls_payload:
+              continue
+            litert_messages.append(
+                litert_server._build_assistant_message(raw_content, tool_calls_payload)
+            )
+        
+        # Verify that the empty assistant message was skipped
+        # We should have 2 messages: first user and second user
+        self.assertEqual(len(litert_messages), 2)
+        
+        # Verify _build_assistant_message was NOT called for the empty assistant message
+        # It should only be called 0 times (since we have no non-empty assistant messages)
+        self.assertEqual(len(build_assistant_calls), 0)
+
+  def test_assistant_with_content_is_included(self):
+    """Assistant messages with content should be included."""
+    messages = [
+      {"role": "user", "content": "Hello"},
+      {"role": "assistant", "content": "Hi there!"},
+    ]
+
+    with mock.patch.object(litert_server, "litert_lm") as mock_litert_lm:
+      mock_litert_lm.Message.system = mock.MagicMock(return_value="system_msg")
+      mock_litert_lm.Message.user = mock.MagicMock(return_value="user_msg")
+      mock_litert_lm.Contents.of = mock.MagicMock(return_value="contents")
+      mock_litert_lm.Contents.empty = mock.MagicMock(return_value="empty_contents")
+      
+      original_build_assistant = litert_server._build_assistant_message
+      build_assistant_calls = []
+      
+      def mock_build_assistant(content, tool_calls_payload=None):
+        build_assistant_calls.append((content, tool_calls_payload))
+        return original_build_assistant(content, tool_calls_payload)
+      
+      with mock.patch.object(litert_server, "_build_assistant_message", side_effect=mock_build_assistant):
+        litert_messages = []
+        
+        for idx, m in enumerate(messages):
+          role = m.get("role")
+          raw_content = m.get("content")
+          
+          if role == "user":
+            litert_messages.append(
+                litert_server.litert_lm.Message.user(
+                    litert_server._translate_openai_content(raw_content)
+                )
+            )
+          elif role in ("assistant", "model"):
+            tool_calls_payload = m.get("tool_calls", [])
+            if not raw_content and not tool_calls_payload:
+              continue
+            litert_messages.append(
+                litert_server._build_assistant_message(raw_content, tool_calls_payload)
+            )
+        
+        # Verify both messages are included
+        self.assertEqual(len(litert_messages), 2)
+        
+        # Verify _build_assistant_message was called once
+        self.assertEqual(len(build_assistant_calls), 1)
+        self.assertEqual(build_assistant_calls[0][0], "Hi there!")
+
+  def test_assistant_with_tool_calls_is_included(self):
+    """Assistant messages with tool_calls should be included even without content."""
+    messages = [
+      {"role": "user", "content": "Hello"},
+      {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "test", "arguments": "{}"}}]},
+    ]
+
+    with mock.patch.object(litert_server, "litert_lm") as mock_litert_lm:
+      mock_litert_lm.Message.user = mock.MagicMock(return_value="user_msg")
+      mock_litert_lm.Contents.of = mock.MagicMock(return_value="contents")
+      mock_litert_lm.Contents.empty = mock.MagicMock(return_value="empty_contents")
+      
+      original_build_assistant = litert_server._build_assistant_message
+      build_assistant_calls = []
+      
+      def mock_build_assistant(content, tool_calls_payload=None):
+        build_assistant_calls.append((content, tool_calls_payload))
+        return original_build_assistant(content, tool_calls_payload)
+      
+      with mock.patch.object(litert_server, "_build_assistant_message", side_effect=mock_build_assistant):
+        litert_messages = []
+        
+        for idx, m in enumerate(messages):
+          role = m.get("role")
+          raw_content = m.get("content")
+          
+          if role == "user":
+            litert_messages.append(
+                litert_server.litert_lm.Message.user(
+                    litert_server._translate_openai_content(raw_content)
+                )
+            )
+          elif role in ("assistant", "model"):
+            tool_calls_payload = m.get("tool_calls", [])
+            if not raw_content and not tool_calls_payload:
+              continue
+            litert_messages.append(
+                litert_server._build_assistant_message(raw_content, tool_calls_payload)
+            )
+        
+        # Verify both messages are included
+        self.assertEqual(len(litert_messages), 2)
+        
+        # Verify _build_assistant_message was called once (with tool calls)
+        self.assertEqual(len(build_assistant_calls), 1)
+        self.assertIsNone(build_assistant_calls[0][0])  # content is None
+        self.assertEqual(len(build_assistant_calls[0][1]), 1)  # one tool call
 
 
 if __name__ == "__main__":

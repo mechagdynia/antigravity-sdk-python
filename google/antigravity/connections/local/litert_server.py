@@ -535,6 +535,11 @@ class LiteRTOpenAIHandler(http.server.BaseHTTPRequestHandler):
           )
         elif role in ("assistant", "model"):
           tool_calls_payload = m.get("tool_calls", [])
+          # Skip empty assistant messages (no content and no tool calls) to avoid
+          # sending invalid messages to OpenAI-compatible APIs like Ollama (GH-225).
+          # Ollama rejects assistant messages without content unless tool_calls is present.
+          if not raw_content and not tool_calls_payload:
+            continue
           litert_messages.append(
               _build_assistant_message(raw_content, tool_calls_payload)
           )
