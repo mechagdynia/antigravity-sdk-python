@@ -17,6 +17,7 @@
 import asyncio
 import base64
 import http.server
+import io
 import json
 import logging
 import socketserver
@@ -3016,6 +3017,115 @@ class DeriveLiteRTCompactionConfigTest(unittest.TestCase):
           max_kv_cache_tokens=65536,
           max_output_tokens=-2000,
       )
+
+
+class LiteRTToolCallStreamingTest(unittest.TestCase):
+  """Regression tests for GH-274: tool-call indices must be unique across chunks."""
+
+  def test_separate_chunks_have_distinct_indices(self):
+    """Two tool calls delivered in separate chunks should have indices 0 and 1."""
+    handler = object.__new__(litert_server.LiteRTOpenAIHandler)
+    handler.wfile = io.BytesIO()
+    handler.send_response = mock.MagicMock()
+    handler.send_header = mock.MagicMock()
+    handler.end_headers = mock.MagicMock()
+
+    # Mock conversation that yields two chunks with one tool call each
+    def fake_send_message_async(prompt):
+      # First chunk: one tool call
+      yield {"content": [], "channels": {}, "tool_calls": [
+          {"function": {"name": "lookup_weather", "arguments": {"city": "Paris"}}}
+      ]}
+      # Second chunk: another tool call
+      yield {"content": [], "channels": {}, "tool_calls": [
+          {"function": {"name": "lookup_time", "arguments": {"timezone": "UTC"}}}
+      ]}
+
+    conv = mock.MagicMock()
+    conv.send_message_async.side_effect = lambda prompt: fake_send_message_async(prompt)
+
+    # Patch time.time to make IDs predictable
+    with mock.patch("google.antigravity.connections.local.litert_server.time.time", return_value=1800000000.0):
+      handler._stream_response(conv, "test prompt", "test-model")
+
+    # Parse the SSE output
+    output = handler.wfile.getvalue().decode("utf-8")
+    chunks = [line for line in output.split("\n\n") if line.startswith("data: ")]
+    
+    # Find tool call chunks (skip initial role delta and final chunks)
+    tool_call_chunks = []
+    for chunk_str in chunks:
+      data = chunk_str[6:]  # Remove "data: " prefix
+      if data == "[DONE]":
+        continue
+      chunk = json.loads(data)
+      if chunk["choices"][0].get("delta", {}).get("tool_calls"):
+        tool_call_chunks.append(chunk)
+
+    # Should have exactly two tool call chunks
+    self.assertEqual(len(tool_call_chunks), 2)
+    
+    # First tool call should have index 0
+    first_tc = tool_call_chunks[0]["choices"][0]["delta"]["tool_calls"][0]
+    self.assertEqual(first_tc["index"], 0)
+    self.assertIn("lookup_weather", first_tc["function"]["name"])
+    
+    # Second tool call should have index 1 (not 0 again!)
+    second_tc = tool_call_chunks[1]["choices"][0]["delta"]["tool_calls"][0]
+    self.assertEqual(second_tc["index"], 1)
+    self.assertIn("lookup_time", second_tc["function"]["name"])
+    
+    # IDs should also be distinct
+    self.assertNotEqual(first_tc["id"], second_tc["id"])
+
+  def test_same_chunk_preserves_sequential_indices(self):
+    """Two tool calls in the same chunk should still have indices 0 and 1."""
+    handler = object.__new__(litert_server.LiteRTOpenAIHandler)
+    handler.wfile = io.BytesIO()
+    handler.send_response = mock.MagicMock()
+    handler.send_header = mock.MagicMock()
+    handler.end_headers = mock.MagicMock()
+
+    # Mock conversation that yields one chunk with two tool calls
+    def fake_send_message_async(prompt):
+      yield {"content": [], "channels": {}, "tool_calls": [
+          {"function": {"name": "first_tool", "arguments": {}}},
+          {"function": {"name": "second_tool", "arguments": {}}}
+      ]}
+
+    conv = mock.MagicMock()
+    conv.send_message_async.side_effect = lambda prompt: fake_send_message_async(prompt)
+
+    with mock.patch("google.antigravity.connections.local.litert_server.time.time", return_value=1800000000.0):
+      handler._stream_response(conv, "test prompt", "test-model")
+
+    # Parse the SSE output
+    output = handler.wfile.getvalue().decode("utf-8")
+    chunks = [line for line in output.split("\n\n") if line.startswith("data: ")]
+    
+    # Find tool call chunk
+    tool_call_chunk = None
+    for chunk_str in chunks:
+      data = chunk_str[6:]
+      if data == "[DONE]":
+        continue
+      chunk = json.loads(data)
+      if chunk["choices"][0].get("delta", {}).get("tool_calls"):
+        tool_call_chunk = chunk
+        break
+
+    self.assertIsNotNone(tool_call_chunk)
+    tool_calls = tool_call_chunk["choices"][0]["delta"]["tool_calls"]
+    
+    # Should have exactly two tool calls
+    self.assertEqual(len(tool_calls), 2)
+    
+    # Indices should be 0 and 1
+    self.assertEqual(tool_calls[0]["index"], 0)
+    self.assertEqual(tool_calls[1]["index"], 1)
+    
+    # IDs should be distinct
+    self.assertNotEqual(tool_calls[0]["id"], tool_calls[1]["id"])
 
 
 if __name__ == "__main__":

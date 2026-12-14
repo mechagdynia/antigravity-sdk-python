@@ -657,6 +657,10 @@ class LiteRTOpenAIHandler(http.server.BaseHTTPRequestHandler):
     finish_reason = "stop"
     text_parts: list[str] = []
     all_tool_calls: list[dict[str, Any]] = []
+    # Response-wide tool-call counter. OpenAI streaming consumers aggregate
+    # tool-call deltas by ``index``, so indices and generated IDs must stay
+    # unique across the whole response, not restart per chunk (see GH-274).
+    tool_call_counter = 0
     # Yield content delta stream
     for chunk in conv.send_message_async(prompt):
       text_output, reasoning_output, tool_calls = _extract_litert_fields(chunk)
@@ -673,13 +677,17 @@ class LiteRTOpenAIHandler(http.server.BaseHTTPRequestHandler):
           delta["content"] = text_output
         if tool_calls:
           now_str = str(int(time.time()))
-          delta["tool_calls"] = [
-              {
-                  **_format_openai_tool_call(tc, i, now_str),
-                  "index": i,
-              }
-              for i, tc in enumerate(tool_calls)
-          ]
+          delta["tool_calls"] = []
+          for tc in tool_calls:
+            delta["tool_calls"].append(
+                {
+                    **_format_openai_tool_call(
+                        tc, tool_call_counter, now_str
+                    ),
+                    "index": tool_call_counter,
+                }
+            )
+            tool_call_counter += 1
           all_tool_calls.extend(delta["tool_calls"])
           finish_reason = "tool_calls"
 
