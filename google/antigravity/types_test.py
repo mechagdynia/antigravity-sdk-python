@@ -1472,6 +1472,36 @@ class ContentFromFileResolverTest(parameterized.TestCase):
       with self.assertRaises(IsADirectoryError):
         types.from_file(tmpdir)
 
+  def test_read_file_safely_directory_raises_is_a_directory_error(self):
+    """Regression test for #296.
+
+    On Windows, ``Path.read_bytes()`` on a directory raises PermissionError
+    ([Errno 13]) instead of IsADirectoryError ([Errno 21]). Simulate that
+    platform behavior and verify _read_file_safely still honors its
+    documented IsADirectoryError contract.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+      target = pathlib.Path(tmpdir)
+      original_read_bytes = pathlib.Path.read_bytes
+
+      def fake_read_bytes(self, *args, **kwargs):
+        if self.is_dir():
+          raise PermissionError(13, 'Permission denied', str(self))
+        return original_read_bytes(self, *args, **kwargs)
+
+      with mock.patch.object(pathlib.Path, 'read_bytes', fake_read_bytes):
+        with self.assertRaises(IsADirectoryError):
+          types._read_file_safely(target)
+        # A non-directory PermissionError must still propagate as-is.
+        def fake_read_bytes_file(self, *args, **kwargs):
+          raise PermissionError(13, 'Permission denied', str(self))
+
+        with mock.patch.object(
+            pathlib.Path, 'read_bytes', fake_read_bytes_file
+        ):
+          with self.assertRaises(PermissionError):
+            types._read_file_safely(target / 'missing_file.bin')
+
   def test_inference_failure_raises_clear_value_error(self):
     """Verifies that an extensionless path failure raises a descriptive ValueError."""
     with tempfile.TemporaryDirectory() as tmpdir:
