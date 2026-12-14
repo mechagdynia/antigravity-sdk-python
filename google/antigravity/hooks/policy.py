@@ -536,6 +536,58 @@ def confirm_run_command(
 PathOrStr = Union[str, os.PathLike[str]]
 
 
+# Tool call argument keys that carry filesystem paths. Mirrored here to
+# avoid a circular import with the connections layer; the connection layer
+# normalizes wire URIs to clean absolute paths before policy evaluation,
+# so these keys hold clean paths by the time predicates run.
+_PATH_ARGUMENT_KEYS: tuple[str, ...] = (
+    "path",
+    "file_path",
+    "directory_path",
+    "TargetFile",
+    "output_path",
+    "script_path",
+    "ScriptPath",
+)
+
+
+def _make_outside_workspaces_predicate(
+    roots: tuple[str, ...],
+) -> Predicate:
+  """Builds a predicate denying file tools targeting paths outside roots.
+
+  The predicate receives the tool call's arguments dict (matching the
+  ``types.ToolCall`` annotation convention used by ``Policy.when``). It
+  denies when a resolvable path argument falls outside every configured
+  workspace root. Calls whose target path cannot be resolved from the
+  arguments are allowed through here: containment for such calls remains
+  enforced at the platform/execution layer.
+  """
+
+  def _outside_workspaces(args: Any) -> bool:
+    if not isinstance(args, dict):
+      return False
+    for key in _PATH_ARGUMENT_KEYS:
+      val = args.get(key)
+      if not isinstance(val, str) or not val:
+        continue
+      try:
+        resolved = os.path.realpath(os.path.expanduser(val))
+      except (OSError, ValueError):
+        continue
+      for root in roots:
+        try:
+          if os.path.commonpath([resolved, root]) == root:
+            return False
+        except ValueError:
+          # Different drives on Windows, or mixed absolute/relative paths.
+          continue
+      return True
+    return False
+
+  return _outside_workspaces
+
+
 def workspace_only(workspaces: Sequence[PathOrStr]) -> list[Policy]:
   """Restricts file tools to the given workspace directories.
 
@@ -547,10 +599,27 @@ def workspace_only(workspaces: Sequence[PathOrStr]) -> list[Policy]:
 
   Returns:
     A list of Policies.
+
+  Raises:
+    ValueError: If ``workspaces`` is empty. An empty list cannot be
+      translated into any containment rule, so accepting it would silently
+      discard the caller's intent (see GH-289).
   """
-  del workspaces
+  if not workspaces:
+    raise ValueError(
+        "workspace_only() requires at least one workspace directory; "
+        "an empty list would silently disable file containment."
+    )
+  roots = tuple(os.path.realpath(os.fspath(ws)) for ws in workspaces)
   file_tools = [t.value for t in types.BuiltinTools.file_tools()]
-  return [deny(tool, name=_WORKSPACE_ONLY_POLICY_NAME) for tool in file_tools]
+  return [
+      deny(
+          tool,
+          when=_make_outside_workspaces_predicate(roots),
+          name=_WORKSPACE_ONLY_POLICY_NAME,
+      )
+      for tool in file_tools
+  ]
 
 
 def auto(
@@ -713,9 +782,16 @@ class _PolicyDecideHook(hooks.PreToolCallDecideHook):
     del context
     tool_call = data
     for p in self._policies:
-      if p.name == _WORKSPACE_ONLY_POLICY_NAME or p.auto:
-        # Workspace boundary containment and auto policy mode safety evaluation
-        # are enforced at the platform/execution layer.
+      if p.auto:
+        # Auto policy mode safety evaluation is enforced at the
+        # platform/execution layer.
+        continue
+
+      if p.name == _WORKSPACE_ONLY_POLICY_NAME and p.when is None:
+        # Legacy workspace_only rules without a path predicate carry no
+        # boundary information; containment for them is enforced at the
+        # platform/execution layer. Rules built by workspace_only() carry
+        # a predicate and are evaluated in-process (see GH-289).
         continue
 
       if not _matches_target(p.tool, tool_call):

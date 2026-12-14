@@ -247,14 +247,37 @@ class PriorityEvaluationTest(unittest.IsolatedAsyncioTestCase):
     result = await hook.run(ctx, _make_tool_call("calc", server_name="math"))
     self.assertFalse(result.allow)
 
-  async def test_workspace_only_skipped_in_process(self):
-    """workspace_only() policies are skipped by _PolicyDecideHook."""
-    policies = policy.workspace_only(["/tmp/workspace"])
-    hook = policy.enforce(policies)
-    ctx = hooks.HookContext()
-    # Should be allowed by default (boundary checks handled by platform)
-    result = await hook.run(ctx, _make_tool_call("view_file", path="/any/path"))
-    self.assertTrue(result.allow)
+  async def test_workspace_only_enforced_in_process(self):
+    """workspace_only() policies deny file tools targeting outside paths.
+
+    Regression test for GH-289: the workspace list was previously dropped,
+    so the in-process evaluator skipped containment entirely.
+    """
+    import os
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as outside:
+      ws = os.path.realpath(ws)
+      outside = os.path.realpath(outside)
+      policies = policy.workspace_only([ws])
+      hook = policy.enforce(policies)
+      ctx = hooks.HookContext()
+      # Path inside the workspace: allowed in-process.
+      inside_call = _make_tool_call(
+          "view_file", path=os.path.join(ws, "ok.txt")
+      )
+      result = await hook.run(ctx, inside_call)
+      self.assertTrue(result.allow)
+      # Path outside every workspace: denied in-process.
+      outside_call = _make_tool_call(
+          "view_file", path=os.path.join(outside, "secret.txt")
+      )
+      result = await hook.run(ctx, outside_call)
+      self.assertFalse(result.allow)
+      # Tools without any path argument fall through to the platform layer.
+      no_path_call = _make_tool_call("view_file")
+      result = await hook.run(ctx, no_path_call)
+      self.assertTrue(result.allow)
 
 
 class ShortCircuitTest(unittest.IsolatedAsyncioTestCase):
@@ -839,6 +862,36 @@ class WorkspaceOnlyTest(unittest.TestCase):
       self.assertEqual(p.decision, policy.Decision.DENY)
       self.assertEqual(p.name, "workspace_only")
       self.assertIn(p.tool, file_tools)
+      # GH-289: the workspace roots must be retained as a predicate so the
+      # in-process evaluator can actually confine file tools.
+      self.assertIsNotNone(p.when)
+
+  def test_workspace_only_empty_list_raises(self):
+    """GH-289: an empty workspace list must not silently pass."""
+    with self.assertRaises(ValueError):
+      policy.workspace_only([])
+
+  def test_workspace_only_predicate_path_matching(self):
+    """GH-289: the predicate denies paths outside the workspace roots."""
+    import os
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as outside:
+      ws = os.path.realpath(ws)
+      outside = os.path.realpath(outside)
+      policies = policy.workspace_only([ws])
+      predicate = policies[0].when
+      self.assertTrue(predicate({"path": os.path.join(outside, "f.txt")}))
+      self.assertFalse(predicate({"path": os.path.join(ws, "f.txt")}))
+      # Nested path under the workspace is inside.
+      self.assertFalse(predicate({"path": os.path.join(ws, "sub", "f.txt")}))
+      # A sibling directory whose name shares the workspace prefix must
+      # not be treated as inside (commonpath boundary check).
+      self.assertTrue(predicate({"path": ws + "-evil/f.txt"}))
+      # No path argument: nothing to confine, allow through.
+      self.assertFalse(predicate({}))
+      # Non-dict args: allow through.
+      self.assertFalse(predicate(None))
 
 
 class McpPolicyTest(unittest.IsolatedAsyncioTestCase):
