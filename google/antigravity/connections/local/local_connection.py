@@ -1620,6 +1620,16 @@ class LocalConnectionStrategy(connection.ConnectionStrategy):
               ws_url,
               additional_headers={"x-goog-api-key": api_key},
               max_size=None,
+              # The harness runs on this same machine and LocalConnection
+              # owns its Popen handle: if the harness dies, the loopback
+              # socket closes and the reader loop notices immediately.
+              # Application-level keepalive pings add nothing here, and a
+              # stalled/slow host (e.g. heavy memory swapping) would
+              # otherwise have a healthy harness torn down with close code
+              # 1011 "keepalive ping timeout". Disable pings entirely.
+              # See GH-291.
+              ping_interval=None,
+              ping_timeout=None,
           )
           return ws, ws_url
         except (OSError, websockets.WebSocketException) as e:

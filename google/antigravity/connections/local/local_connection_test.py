@@ -4294,13 +4294,64 @@ class LocalConnectionStrategyConnectTest(unittest.IsolatedAsyncioTestCase):
             "ws://localhost:8080/",
             additional_headers={"x-goog-api-key": "fake-key"},
             max_size=None,
+            ping_interval=None,
+            ping_timeout=None,
         ),
         mock.call(
             "ws://127.0.0.1:8080/",
             additional_headers={"x-goog-api-key": "fake-key"},
             max_size=None,
+            ping_interval=None,
+            ping_timeout=None,
         ),
     ])
+
+  @mock.patch("websockets.connect", new_callable=mock.AsyncMock)
+  @mock.patch("subprocess.Popen")
+  async def test_connect_disables_websocket_keepalive_pings(
+      self, mock_popen, mock_connect
+  ):
+    """Regression test for GH-291.
+
+    The local harness lives on the same machine and its liveness is already
+    observable through the loopback socket, so application-level keepalive
+    pings must be disabled: on a stalled/slow host they tore down a healthy
+    harness with close code 1011 "keepalive ping timeout".
+    """
+    output_config = localharness_pb2.OutputConfig(port=8080, api_key="fake-key")
+    serialized = output_config.SerializeToString()
+    length_bytes = struct.pack("<I", len(serialized))
+
+    mock_proc = mock.MagicMock()
+    mock_proc.stdin = mock.MagicMock()
+    mock_proc.stdout = mock.MagicMock()
+    mock_proc.stderr = io.BytesIO(b"")
+    mock_proc.stdout.read.side_effect = [length_bytes, serialized]
+    mock_popen.return_value = mock_proc
+
+    mock_ws = mock.MagicMock()
+    mock_ws.send = mock.AsyncMock()
+    mock_ws.recv = mock.AsyncMock(return_value="{}")
+    mock_ws.close = mock.AsyncMock()
+    mock_ws.__aiter__.return_value = []
+    mock_connect.return_value = mock_ws
+
+    models = [
+        types.ModelTarget(
+            name="gemini-3.5-flash",
+            types=[types.ModelType.TEXT],
+            endpoint=types.GeminiAPIEndpoint(api_key="explicit-key"),
+        )
+    ]
+    strategy = self._make_strategy(models=models)
+
+    async with strategy:
+      pass
+
+    self.assertEqual(mock_connect.call_count, 1)
+    _, kwargs = mock_connect.call_args
+    self.assertIsNone(kwargs["ping_interval"])
+    self.assertIsNone(kwargs["ping_timeout"])
 
 
 _get_default_binary_path = local_connection._get_default_binary_path_external
