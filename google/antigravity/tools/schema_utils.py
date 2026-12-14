@@ -70,6 +70,7 @@ _LITERAL_KEYWORDS: frozenset[str] = frozenset((
     "example",
     "examples",
     "dependentRequired",
+    "required",
     "title",
     "description",
     "summary",
@@ -85,8 +86,12 @@ def normalize_schema(schema: Any) -> Any:
   snake_case JSON Schema keywords to camelCase (e.g. `any_of` -> `anyOf`,
   `multiple_of` -> `multipleOf`, `read_only` -> `readOnly`), and preserves
   literal values and metadata (`enum`, `const`, `default`, `example`,
-  `examples`, `dependentRequired`, `title`, `description`, `summary`, `format`,
-  `pattern`).
+  `examples`, `dependentRequired`, `required`, `title`, `description`,
+  `summary`, `format`, `pattern`).
+
+  `required` entries are literal property identifiers, not type names, so
+  they are preserved verbatim even when they match an uppercase type token
+  (e.g. a property literally named ``STRING``); see GH-272.
 
   Args:
       schema: The raw schema dictionary, list, string, or GenAI Type enum.

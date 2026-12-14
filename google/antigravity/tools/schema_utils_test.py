@@ -343,6 +343,39 @@ class SchemaUtilsTest(unittest.TestCase):
     self.assertEqual(prop["format"], "NUMBER")
     self.assertEqual(prop["pattern"], "ARRAY")
 
+  def test_required_property_names_matching_type_names_preserved(self):
+    """Regression test for GH-272.
+
+    ``required`` entries are literal property identifiers, not type
+    declarations. Normalization must not lowercase them when they match an
+    uppercase type token, otherwise a schema requiring a property named
+    ``STRING`` would end up requiring the undeclared property ``string``.
+    """
+    input_schema = {
+        "type": "object",
+        "properties": {"STRING": {"type": "string"}},
+        "required": ["STRING"],
+    }
+    normalized = schema_utils.normalize_schema(input_schema)
+    self.assertEqual(normalized["required"], ["STRING"])
+    self.assertIn("STRING", normalized["properties"])
+
+    # A valid instance stays valid after normalization.
+    import jsonschema
+
+    instance = {"STRING": "valid value"}
+    jsonschema.validate(instance, input_schema)
+    jsonschema.validate(instance, normalized)
+
+    # Ordinary lowercase required names are unaffected.
+    mixed = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "OBJECT": {"type": "object"}},
+        "required": ["name", "OBJECT"],
+    }
+    normalized_mixed = schema_utils.normalize_schema(mixed)
+    self.assertEqual(normalized_mixed["required"], ["name", "OBJECT"])
+
   def test_passthrough_non_schema_values(self):
     self.assertEqual(schema_utils.normalize_schema(42), 42)
     self.assertEqual(schema_utils.normalize_schema(3.14), 3.14)
